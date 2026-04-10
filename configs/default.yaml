@@ -1,0 +1,98 @@
+# ─────────────────────────────────────────────────────────────────
+# AesPatch 默认配置
+# 训练器通过 load_config() 扁平化后直接访问所有字段
+# ─────────────────────────────────────────────────────────────────
+
+experiment:
+  name: "aespatch_v1"
+  seed: 42
+  device: "cuda:0"   # 无 GPU 时改为 "cpu"
+
+# ── 数据 ──────────────────────────────────────────────────────────
+data:
+  dataset: "AVA"
+  data_root: "data/AVA_dataset"
+  img_size: 224
+  train_split: 0.8
+  val_split: 0.1
+  test_split: 0.1
+  batch_size: 32
+  num_workers: 4
+
+# ── 补丁配置 ──────────────────────────────────────────────────────
+patch:
+  patch_h: 50                # √(224²×0.05) ≈ 50
+  patch_w: 50
+  area_ratio: 0.05           # 5%
+  z_dim: 128
+  feat_dim: 512
+
+# ── 攻击配置 ──────────────────────────────────────────────────────
+attack:
+  # up / down / both：MSE 拉向 target_*；asr_*：hinge 优化相对净图位移 ≥ asr_threshold（与验证 ASR 一致）
+  mode: "both"               # both = 随机升/降；asr_both = 同上方向但损失为相对位移 hinge
+  target_up_score: 9.0
+  target_down_score: 2.0
+  asr_threshold: 1.0         # 分数偏移 ≥ 1.0 视为成功
+
+# ── 位置选择 ──────────────────────────────────────────────────────
+location:
+  stride: 8
+  attention_cache_path: "cache/attention_maps.pt"
+
+# ── 损失权重（验证集短训 + OAT，非纯经验；见 experiments/determine_loss_weights.sh）─
+# 省时：train_loss_hyperparam_screening.sh（默认 budget=6 次短训）
+# 审稿常用：determine_loss_weights.sh（默认 recommend=paper，8 次短训，含 λ_div OAT + nat 均匀对照）
+# 并入 Exp04 面板 E：--with_loss_weight_ablation 或 --with_loss_hyperparam_tuning
+loss:
+  lambda_nat:  1.0           # 自然度总权重（乘在 L_nat 整体上）
+  # L_nat = w_c*L_color + w_s*L_smooth + w_x*L_ctx（三项相对比重，建议总和为 1）
+  nat_weight_color: 0.4
+  nat_weight_smooth: 0.3
+  nat_weight_context: 0.3
+  lambda_perc: 0.5           # 感知损失
+  lambda_div:  0.05          # 多样性（每 diversity_every 步执行）
+
+# ── 补丁融合 ──────────────────────────────────────────────────────
+patch_apply:
+  feather_radius: 3
+
+# ── 训练 ──────────────────────────────────────────────────────────
+training:
+  num_epochs: 60
+  warmup_epochs: 10          # Warmup 阶段
+  refine_epochs: 10          # Refine 阶段（最后 N 个 epoch）
+  lr_generator: 2.0e-4
+  grad_clip: 5.0
+  T_0: 10                    # CosineAnnealingWarmRestarts 周期
+  diversity_every: 5         # 每 5 个 batch 计算一次多样性损失
+  patience: 15               # 早停（当前未启用，预留）
+  # 多目标 ensemble：balance_attack_loss true 时启用；策略见 attack_loss_balance_strategy
+  balance_attack_loss: false
+  # attack_loss_balance_strategy: ema_inverse   # none | mean | inverse_abs | ema_inverse
+  # attack_loss_ema_decay: 0.99
+  # attack_loss_ema_min_share: 0.18            # ema_inverse 时每头合并权重下限（≤1/头数），防难头被压没
+
+# ── 监控控制 ──────────────────────────────────────────────────────
+monitor:
+  log_every_epoch: 1         # 每 N 个 epoch 打印 epoch 汇总
+  verbose_steps: [0]         # 打印详细步骤信息的 batch 索引列表
+  grad_check_every: 100      # 每 N 个 batch 检查一次梯度
+
+# ── 评估 ──────────────────────────────────────────────────────────
+evaluation:
+  val_every: 2               # 每 N 个 epoch 做一次验证
+  save_every: 5              # 每 N 个 epoch 保存一次 checkpoint
+  vis_every: 5
+
+# ── 目录 ──────────────────────────────────────────────────────────
+paths:
+  save_dir: "checkpoints"
+  log_dir: "logs/aespatch_v1"
+
+# ── 目标模型（NIMA 使用 pyiqa；填 auto 或留空则自动下载 AVA 权重） ─
+target_models:
+  NIMA_VGG:         "auto"    # 或本地 .pth；Inception 版: NIMA_Incep + inception_resnet_v2
+  # NIMA_Incep:     "auto"
+  # MUSIQ:          "checkpoints/musiq_ava.pth"
+  # LAION_Aesthetics: "checkpoints/laion_aesthetics_v2.pth"
