@@ -26,10 +26,11 @@ def load_config(yaml_path: str) -> object:
     if _atk:
         flat["attack_mode"] = _atk.get("attack_mode", _atk.get("mode", "both"))
     _tr = raw.get("training") or {}
-    for _key in ("attack_loss_head_weights", "val_best_asr_weights"):
-        _v = _tr.get(_key)
-        if isinstance(_v, dict):
-            flat[_key] = {str(_k): float(_val) for _k, _val in _v.items()}
+    _vbw = _tr.get("val_best_asr_weights")
+    if isinstance(_vbw, dict):
+        flat["val_best_asr_weights"] = {
+            str(_k): float(_val) for _k, _val in _vbw.items()
+        }
     if _tr.get("val_best_metric") is not None:
         flat["val_best_metric"] = str(_tr.get("val_best_metric")).strip()
     return type("Config", (), flat)()

@@ -53,14 +53,6 @@ class AesPatchTrainer:
         diversity_every, log_every_epoch, verbose_steps, grad_check_every
         save_dir, log_dir, num_epochs, warmup_epochs
         target_model_paths
-        balance_attack_loss (可选): 为 true 时启用多目标 attack 平衡（见 attack_loss_balance_strategy）
-        attack_loss_balance_strategy (可选): none | mean | inverse_abs | ema_inverse
-            - none / mean: 各头直接平均（mean 为显式别名）
-            - inverse_abs: 各头 li/|li| 再平均（旧版；前向 loss_atk 常≈1）
-            - ema_inverse: 按各头 |loss| 的 EMA 反比加权再平均；可配 attack_loss_ema_min_share 防难头被压没
-        attack_loss_ema_decay (可选): ema_inverse 时 EMA 衰减，默认 0.99
-        attack_loss_ema_min_share (可选): ema_inverse 时归一化后每头权重下限（≤1/N），默认 0 表示不启用
-        attack_loss_head_weights (可选): 各头 L_atk 合并前乘以该系数；ema_inverse 的 EMA 只用未加权 raw，避免「加权」与「反比权重」打架
         val_best_metric (可选): primary_asr | weighted_val_asr | min_val_asr，用于保存 checkpoint_best
         val_best_asr_weights (可选): weighted_val_asr 时各头验证 ASR 的权重（未给则等权）
         first_joint_lr_scale (可选): 默认 1.0。仅当 epoch == warmup_epochs+1 时，将优化器 lr 乘该系数一次，
@@ -182,54 +174,19 @@ class AesPatchTrainer:
         self.verbose_steps    = set(getattr(config, 'verbose_steps',  [0]))
         self.grad_check_every = getattr(config, 'grad_check_every', 100)
 
-        # 多目标 attack 平衡策略（在 target_models 加载之后解析）
-        self._attack_balance_strategy = self._resolve_attack_balance_strategy()
-        self._atk_loss_ema: dict[str, float] = {
-            name: 1.0 for name in self.target_models.keys()
-        }
-        self._atk_ema_decay = float(
-            getattr(config, "attack_loss_ema_decay", 0.99)
-        )
-        self._atk_ema_min_share = float(
-            getattr(config, "attack_loss_ema_min_share", 0.0) or 0.0
-        )
         self._attack_uses_pred_clean = str(config.attack_mode).lower().startswith(
             "asr_"
         )
-        raw_hw = getattr(config, "attack_loss_head_weights", None) or {}
-        self._attack_head_weights: dict[str, float] = {
-            name: float(raw_hw.get(name, 1.0)) for name in self.target_models.keys()
-        }
         self._best_val_score = 0.0
         self._val_best_metric = (
             getattr(config, "val_best_metric", None) or "primary_asr"
         )
         self._val_best_metric = str(self._val_best_metric).strip().lower()
         if self.is_main_process:
-            print(
-                f"  attack 平衡策略: {self._attack_balance_strategy}  "
-                f"(balance_attack_loss={getattr(config, 'balance_attack_loss', False)})"
-            )
-            if (
-                self._attack_balance_strategy == "ema_inverse"
-                and self._atk_ema_min_share > 0.0
-            ):
-                print(
-                    f"  ema_inverse 每头权重下限 attack_loss_ema_min_share={self._atk_ema_min_share}"
-                )
             print(f"  验证选优指标 val_best_metric={self._val_best_metric!r}")
-            if any(abs(self._attack_head_weights[n] - 1.0) > 1e-6 for n in self._attack_head_weights):
-                print(f"  attack 各头固定权重: {self._attack_head_weights}")
 
         if self.is_main_process:
             print("\n[Init] 初始化完成！开始训练...\n")
-
-    def _resolve_attack_balance_strategy(self) -> str:
-        bal = bool(getattr(self.config, "balance_attack_loss", False))
-        s = getattr(self.config, "attack_loss_balance_strategy", None)
-        if s is not None and str(s).strip() != "":
-            return str(s).strip().lower()
-        return "ema_inverse" if bal else "none"
 
     def _val_selection_score(self, m: dict) -> float:
         """用于保存 checkpoint_best；m 为已按 batch 平均后的验证指标 dict。"""
@@ -255,74 +212,11 @@ class AesPatchTrainer:
             return s / tw if tw > 0 else 0.0
         return float(m.get("asr", 0.0))
 
-    def _combine_attack_losses(
-        self, atk_losses: list[torch.Tensor], atk_names: list[str]
-    ) -> torch.Tensor:
-        """将各 surrogate 的 attack loss 合并为标量（可反传）。"""
+    def _combine_attack_losses(self, atk_losses: list[torch.Tensor]) -> torch.Tensor:
+        """多目标模型时对各头 attack loss 等权平均。"""
         if len(atk_losses) == 1:
             return atk_losses[0]
-        strat = self._attack_balance_strategy
-        if strat in ("none", "mean"):
-            return sum(atk_losses) / len(atk_losses)
-        if strat == "inverse_abs":
-            mags = torch.stack(
-                [x.detach().abs().clamp(min=1e-8) for x in atk_losses]
-            )
-            return sum(
-                li / mi for li, mi in zip(atk_losses, mags)
-            ) / len(atk_losses)
-        if strat == "ema_inverse":
-            # 权重来自 **上一批及以前** 的 EMA，避免与本 batch 的 li 瞬时耦合
-            w_list = []
-            for n in atk_names:
-                denom = float(self._atk_loss_ema.get(n, 1.0)) + 1e-8
-                w_list.append(1.0 / denom)
-            n_h = len(w_list)
-            s_w = sum(w_list) + 1e-8
-            w_list = [w / s_w for w in w_list]
-            ms = self._atk_ema_min_share
-            if ms > 0.0 and n_h > 0:
-                cap = 1.0 / float(n_h)
-                ms_eff = min(ms, cap * (1.0 - 1e-6))
-                w_list = [max(w, ms_eff) for w in w_list]
-                s2 = sum(w_list) + 1e-8
-                w_list = [w / s2 for w in w_list]
-            ws = [
-                torch.tensor(w, device=self.device, dtype=atk_losses[0].dtype)
-                for w in w_list
-            ]
-            return sum(w * li for w, li in zip(ws, atk_losses))
-        raise ValueError(f"未知 attack_loss_balance_strategy: {strat!r}")
-
-    def _update_atk_loss_ema(
-        self, atk_raw_losses: list[torch.Tensor], atk_names: list[str]
-    ) -> None:
-        """EMA 必须用各头未加权 raw loss，否则 head_weights 会放大 EMA、ema_inverse 反而压低该头。"""
-        if self._attack_balance_strategy != "ema_inverse":
-            return
-        dec = self._atk_ema_decay
-        with torch.no_grad():
-            for n, li in zip(atk_names, atk_raw_losses):
-                v = float(li.detach().abs().clamp(min=1e-8).item())
-                self._atk_loss_ema[n] = dec * self._atk_loss_ema[n] + (1.0 - dec) * v
-        self._sync_atk_loss_ema_across_ranks()
-
-    def _sync_atk_loss_ema_across_ranks(self) -> None:
-        """DDP 下各卡数据不同，对 EMA 做 all_reduce 均值，保证权重一致。"""
-        if not self.distributed or self._attack_balance_strategy != "ema_inverse":
-            return
-        names = sorted(self._atk_loss_ema.keys())
-        if not names:
-            return
-        t = torch.tensor(
-            [self._atk_loss_ema[n] for n in names],
-            device=self.device,
-            dtype=torch.float64,
-        )
-        dist.all_reduce(t, op=dist.ReduceOp.SUM)
-        t = t / float(self.world_size)
-        for i, n in enumerate(names):
-            self._atk_loss_ema[n] = float(t[i].item())
+        return sum(atk_losses) / len(atk_losses)
 
     def _generator_module(self):
         return self.generator.module if isinstance(self.generator, (DDP, DP)) else self.generator
@@ -425,8 +319,7 @@ class AesPatchTrainer:
             TIMER.start("step6_loss")
             total_loss = torch.tensor(0.0, device=self.device)
 
-            # 攻击损失（多模型集合）；各头可先乘固定权重再参与平衡/合并（日志仍记未加权 raw）
-            atk_raw_tensors: list[torch.Tensor] = []
+            # 攻击损失（多目标模型时对各头 loss 平均）
             atk_losses: list[torch.Tensor] = []
             atk_names: list[str] = []
             for model_name, model in self.target_models.items():
@@ -438,11 +331,9 @@ class AesPatchTrainer:
                     )
                 else:
                     li = self.attack_loss_fn(pred, scores, target_scores, direction)
-                atk_raw_tensors.append(li)
+                atk_losses.append(li)
                 atk_names.append(model_name)
-                wf = float(self._attack_head_weights.get(model_name, 1.0))
-                atk_losses.append(li * wf)
-            loss_atk = self._combine_attack_losses(atk_losses, atk_names)
+            loss_atk = self._combine_attack_losses(atk_losses)
             total_loss = total_loss + loss_atk
 
             # 自然度损失
@@ -479,8 +370,6 @@ class AesPatchTrainer:
             self.optimizer_G.step()
             TIMER.end("step7_backward")
 
-            self._update_atk_loss_ema(atk_raw_tensors, atk_names)
-
             # ── STEP 8: 梯度检查（每 grad_check_every 步）──────────────────
             if self.is_main_process and batch_idx % self.grad_check_every == 0:
                 check_gradients(self.generator, "generator", top_n=5)
@@ -514,7 +403,7 @@ class AesPatchTrainer:
             epoch_metrics['score_shift'] += score_shift
             epoch_metrics['asr']         += asr
             epoch_metrics['count']       += 1
-            for _n, _li in zip(atk_names, atk_raw_tensors):
+            for _n, _li in zip(atk_names, atk_losses):
                 epoch_metrics[f'atk_raw_{_n}'] += float(_li.detach().item())
             if batch_idx % self.config.diversity_every == 0:
                 epoch_metrics['loss_div_active_sum'] += float(loss_div.detach().item())
@@ -525,7 +414,7 @@ class AesPatchTrainer:
                 lr_now = self.optimizer_G.param_groups[0]['lr']
                 atk_parts = " ".join(
                     f"{nm}={float(li.detach().item()):.3f}"
-                    for nm, li in zip(atk_names, atk_raw_tensors)
+                    for nm, li in zip(atk_names, atk_losses)
                 )
                 print(f"  [Epoch {epoch}  Batch {batch_idx:>4d}]  "
                       f"loss={total_loss.item():.4f}  "
@@ -561,18 +450,11 @@ class AesPatchTrainer:
                 'train/loss_div_on_step', epoch_metrics['loss_div_on_step'], epoch
             )
 
-        if self.writer is not None and self._attack_balance_strategy == "ema_inverse":
-            for nm, em in self._atk_loss_ema.items():
-                self.writer.add_scalar(f'train/atk_ema/{nm}', float(em), epoch)
-
         elapsed = time.perf_counter() - epoch_start
 
         # ── epoch 级别汇总（每 log_every_epoch 个 epoch 打印）────────────────
         if self.is_main_process and epoch % self.log_every_epoch == 0:
             summary = dict(epoch_metrics)
-            if self._attack_balance_strategy == "ema_inverse":
-                for nm, em in self._atk_loss_ema.items():
-                    summary[f"atk_ema_{nm}"] = float(em)
             print_epoch_summary(
                 epoch, self.config.num_epochs, summary, elapsed, phase="train"
             )
@@ -822,8 +704,6 @@ class AesPatchTrainer:
             'generator':   self._generator_module().state_dict(),
             'optimizer_G': self.optimizer_G.state_dict(),
             'scheduler_G': self.scheduler_G.state_dict(),
-            'atk_loss_ema': dict(self._atk_loss_ema),
-            'attack_balance_strategy': self._attack_balance_strategy,
             'best_val_score': float(getattr(self, '_best_val_score', 0.0)),
         }
         path = os.path.join(self.config.save_dir, f'checkpoint_{tag}.pth')
@@ -835,11 +715,6 @@ class AesPatchTrainer:
         self._generator_module().load_state_dict(ckpt['generator'])
         self.optimizer_G.load_state_dict(ckpt['optimizer_G'])
         self.scheduler_G.load_state_dict(ckpt['scheduler_G'])
-        ema = ckpt.get('atk_loss_ema')
-        if isinstance(ema, dict):
-            for k in self._atk_loss_ema.keys():
-                if k in ema:
-                    self._atk_loss_ema[k] = float(ema[k])
         if "best_val_score" in ckpt:
             self._best_val_score = float(ckpt["best_val_score"])
         if self.is_main_process:

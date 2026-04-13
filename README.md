@@ -42,7 +42,7 @@ pip install -r requirements.txt
 python scripts/train.py --config configs/default.yaml
 
 # 多卡 DDP（全局 batch ≈ YAML 中 batch_size × GPU 数）
-CUDA_VISIBLE_DEVICES=0,1 torchrun --nproc_per_node=2 scripts/train.py --config configs/ensemble_all.yaml
+CUDA_VISIBLE_DEVICES=0,1 torchrun --nproc_per_node=2 scripts/train.py --config configs/default.yaml
 ```
 
 常用参数：

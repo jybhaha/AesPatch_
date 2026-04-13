@@ -5,7 +5,7 @@
     python scripts/train.py --config configs/default.yaml --resume checkpoints/checkpoint_epoch10.pth
 
 双卡 DDP（推荐，全局 batch = YAML 中 batch_size × GPU 数）:
-    CUDA_VISIBLE_DEVICES=0,1 torchrun --nproc_per_node=2 scripts/train.py --config configs/ensemble_all.yaml
+    CUDA_VISIBLE_DEVICES=0,1 torchrun --nproc_per_node=2 scripts/train.py --config configs/default.yaml
 """
 import argparse
 import atexit
@@ -210,8 +210,7 @@ def main():
                   'batch_size', 'num_epochs', 'lr_generator',
                   'lambda_nat', 'lambda_perc', 'lambda_div',
                   'nat_weight_color', 'nat_weight_smooth', 'nat_weight_context',
-                  'balance_attack_loss', 'attack_loss_balance_strategy', 'attack_loss_ema_decay',
-                  'val_best_metric', 'attack_loss_head_weights', 'val_best_asr_weights']:
+                  'val_best_metric', 'val_best_asr_weights']:
             if hasattr(config, k):
                 print(f"  {k:<25} = {getattr(config, k)}")
         tm = getattr(config, 'target_model_paths', {}) or {}

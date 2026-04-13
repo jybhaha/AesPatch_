@@ -67,11 +67,6 @@ training:
   T_0: 10                    # CosineAnnealingWarmRestarts 周期
   diversity_every: 5         # 每 5 个 batch 计算一次多样性损失
   patience: 15               # 早停（当前未启用，预留）
-  # 多目标 ensemble：balance_attack_loss true 时启用；策略见 attack_loss_balance_strategy
-  balance_attack_loss: false
-  # attack_loss_balance_strategy: ema_inverse   # none | mean | inverse_abs | ema_inverse
-  # attack_loss_ema_decay: 0.99
-  # attack_loss_ema_min_share: 0.18            # ema_inverse 时每头合并权重下限（≤1/头数），防难头被压没
 
 # ── 监控控制 ──────────────────────────────────────────────────────
 monitor:
