@@ -83,19 +83,3 @@ scripts/           # train.py / infer.py
 utils/             # config_load（训练与推理共用）、monitor 等
 ```
 
-## 引用
-
-若本代码对你的研究有帮助，请引用论文（正式发表后可将 BibTeX 贴到此处）：
-
-```bibtex
-@article{your2026aespatch,
-  title   = {Your Paper Title},
-  author  = {Your Name},
-  journal = {Venue},
-  year    = {2026}
-}
-```
-
-## 许可与免责声明
-
-请自行在仓库根目录添加 `LICENSE`（若尚未添加）。对抗样本相关技术可能受所在地法规约束，本代码仅供学术研究使用，请勿用于未授权场景。
